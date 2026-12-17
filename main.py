@@ -1,17 +1,13 @@
-"""Buyer-diversity scalper for the pump.fun 6h paper replay (Dec 17).
+"""Dec 17 entry: follow broad early demand, exit mechanically.
 
-Most fresh bonding-curve coins fade within minutes. This bot waits
-for the tape to prove demand before spending: a dozen trades, at
-least six distinct buyers, buy flow at least 2.2x sell flow, and a
-price already up 30%-140% from first sight (confirmed, not yet
-vertical). Candidates rank by log price rise plus capped flow
-imbalance plus buyer diversity, so broad demand beats one whale.
-Stakes are tiny and fixed; positions sell whole on take-profit,
-stop-loss, a trailing exit, or a time stop. A relaxed late mode
-secures enough distinct-coin round trips for the guardrail.
-Nothing reads the clock, environment, or randomness, and ties break
-by mint address, so both replay executions emit identical orders.
-Paper money only; no real funds are traded.
+Idea in one breath: a newborn pump.fun coin earns a tiny paper
+position only when many different wallets are already buying it,
+the buy side dominates the sell side, and the curve price has
+climbed enough to show momentum without going vertical.  Every
+position is then managed by fixed percentage rules, so the bot
+never argues with itself mid-trade.  A late, looser pass makes
+sure enough distinct coins get traded for the round-trip guardrail.
+All decisions derive from the replay tape alone.
 """
 
 import math
@@ -19,195 +15,192 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
-
 import makefun_bot  # noqa: E402
 
-SOL = makefun_bot.LAMPORTS_PER_SOL
-STAKE = 45_000_000            # 0.045 SOL per entry
-MIN_STAKE = 20_000_000        # stay above the round-trip floor
-BUY_SLIPPAGE_BPS = 750
-SELL_SLIPPAGE_BPS = 950
+LAMPORTS = makefun_bot.LAMPORTS_PER_SOL
 
-# Entry confirmation: demand must be broad and visible on the tape.
-MIN_TRADES = 12
-MIN_BUYERS = 6
-MIN_RISE = 1.30               # at least +30% from first seen
-MAX_RISE = 2.4                # past +140% we would be chasing
-MIN_BUY_RATIO = 2.2           # buy SOL at least 2.2x sell SOL
-MAX_AGE_SLOTS = 2_100         # roughly 14 minutes after creation
-MIN_REAL_SOL = 4 * SOL
-MAX_REAL_SOL = 55 * SOL
+# Position sizing: deliberately small versus the paper bankroll.
+ORDER_LAMPORTS = 45_000_000
+FLOOR_LAMPORTS = 20_000_000
+BUY_BPS = 750
+SELL_BPS = 950
 
-# Exits, relative to the curve price when the buy was sent.
-TAKE_PROFIT = 1.40
-STOP_LOSS = 0.81
-TRAIL_ARM = 1.25              # trailing exit arms after +25%
-TRAIL_DROP = 0.86             # and fires 14% below the peak
-TIME_STOP_SLOTS = 3_300       # roughly 22 minutes
+# What "broad early demand" means numerically.
+AGE_LIMIT = 2_100            # slots since first sight (~14 min)
+TRADE_FLOOR = 12
+BUYER_FLOOR = 6
+RISE_BAND = (1.30, 2.40)     # versus the first price we saw
+FLOW_MULTIPLE = 2.2          # buy lamports per sell lamport
+RESERVE_BAND = (4, 55)       # real quote reserves, in SOL
 
-# Late mode: guarantee the distinct-coin round-trip guardrail.
-LATE_AFTER_SLOTS = 25_500     # about 2h50m into the window
-LATE_TARGET_COINS = 28
+# Mechanical exits, as multiples of the entry curve price.
+PROFIT_AT = 1.40
+LOSS_AT = 0.81
+TRAIL_AFTER = 1.25
+TRAIL_GAP = 0.86
+HOLD_LIMIT = 3_450           # slots (~23 min) at most
 
+# Late pass: trade more freely so the guardrail is met.
+LATE_FROM = 25_500           # slots after the window opens
+DISTINCT_GOAL = 28
 
-class Coin:
-    __slots__ = ("born_slot", "first_price", "trades", "buyers",
-                 "buy_sol", "sell_sol", "last_slot")
-
-    def __init__(self, slot, price):
-        self.born_slot = slot
-        self.first_price = price
-        self.trades = 0
-        self.buyers = set()
-        self.buy_sol = 0
-        self.sell_sol = 0
-        self.last_slot = slot
+# mint -> dict of running tape statistics
+tape = {}
+# mint -> [entry price, entry slot, best price since entry]
+held = {}
+ever_bought = set()
+window_start = None
 
 
-coins = {}          # mint -> Coin
-entries = {}        # mint -> [entry_price, entry_slot, peak_price]
-traded = set()      # mints we have sent a buy for
-first_slot = None
-
-
-def curve_price(curve):
+def spot(curve):
+    """Curve price in quote-per-token, or None when unusable."""
     if curve is None or curve.virtual_token_reserves <= 0:
         return None
     return curve.virtual_quote_reserves / curve.virtual_token_reserves
 
 
-def observe(state, batch):
-    for event in batch["events"]:
-        mint = event["mint"]
-        price = curve_price(state.curves.get(mint))
-        coin = coins.get(mint)
-        if coin is None:
-            coin = Coin(event["slot"], price)
-            coins[mint] = coin
-        if coin.first_price is None and price is not None:
-            coin.first_price = price
-        coin.last_slot = event["slot"]
-        if event["event"] == "TradeEvent":
-            coin.trades += 1
-            amount = int(event.get("quote_amount") or event.get("sol_amount") or 0)
-            if event.get("is_buy"):
-                coin.buy_sol += amount
-                if event.get("user"):
-                    coin.buyers.add(event["user"])
-            else:
-                coin.sell_sol += amount
+def absorb(state, batch):
+    """Fold one batch of tape events into the per-coin statistics."""
+    for ev in batch["events"]:
+        mint = ev["mint"]
+        stats = tape.get(mint)
+        if stats is None:
+            stats = {
+                "born": ev["slot"],
+                "open": spot(state.curves.get(mint)),
+                "trades": 0,
+                "buyers": set(),
+                "inflow": 0,
+                "outflow": 0,
+                "seen": ev["slot"],
+            }
+            tape[mint] = stats
+        if stats["open"] is None:
+            stats["open"] = spot(state.curves.get(mint))
+        stats["seen"] = ev["slot"]
+        if ev["event"] != "TradeEvent":
+            continue
+        stats["trades"] += 1
+        lamports = int(ev.get("quote_amount") or ev.get("sol_amount") or 0)
+        if ev.get("is_buy"):
+            stats["inflow"] += lamports
+            if ev.get("user"):
+                stats["buyers"].add(ev["user"])
+        else:
+            stats["outflow"] += lamports
 
 
-def exit_orders(state, batch, budget):
-    orders = []
-    for mint in list(entries):
-        holding = state.positions.get(mint)
-        if holding is None:
-            if batch["slot"] - entries[mint][1] > 200:
-                del entries[mint]
+def sell_orders(state, batch, allowance):
+    """Whole-position exits: profit, loss, trailing, or time."""
+    out = []
+    for mint in list(held):
+        position = state.positions.get(mint)
+        if position is None:
+            if batch["slot"] - held[mint][1] > 200:
+                held.pop(mint, None)
             continue
-        entry_price, entry_slot, peak = entries[mint]
-        price = curve_price(state.curves.get(mint))
-        if price is None or entry_price is None:
+        entry_px, entry_slot, best_px = held[mint]
+        now_px = spot(state.curves.get(mint))
+        if now_px is None or not entry_px:
             continue
-        peak = max(peak, price)
-        entries[mint] = [entry_price, entry_slot, peak]
-        ratio = price / entry_price
-        aged = batch["slot"] - entry_slot >= TIME_STOP_SLOTS
-        trailing = peak >= entry_price * TRAIL_ARM and price <= peak * TRAIL_DROP
-        if ratio >= TAKE_PROFIT or ratio <= STOP_LOSS or trailing or aged:
-            if len(orders) >= budget:
+        best_px = max(best_px, now_px)
+        held[mint] = [entry_px, entry_slot, best_px]
+        move = now_px / entry_px
+        stale = batch["slot"] - entry_slot >= HOLD_LIMIT
+        rolled_over = best_px >= entry_px * TRAIL_AFTER and now_px <= best_px * TRAIL_GAP
+        if move >= PROFIT_AT or move <= LOSS_AT or rolled_over or stale:
+            if len(out) >= allowance:
                 break
-            orders.append({
+            out.append({
                 "side": "sell",
                 "mint": mint,
-                "token_amount": holding.token_amount,
-                "max_slippage_bps": SELL_SLIPPAGE_BPS,
+                "token_amount": position.token_amount,
+                "max_slippage_bps": SELL_BPS,
             })
-            del entries[mint]
-    return orders
+            held.pop(mint, None)
+    return out
 
 
-def qualifies(coin, curve, price, slot, late):
+def wanted(stats, curve, price, slot, late):
+    """True when a coin passes the demand filter (or the late pass)."""
     if curve is None or curve.complete or price is None:
         return False
-    if not (MIN_REAL_SOL <= curve.real_quote_reserves <= MAX_REAL_SOL):
+    low_sol, high_sol = RESERVE_BAND
+    if not low_sol * LAMPORTS <= curve.real_quote_reserves <= high_sol * LAMPORTS:
         return False
-    if coin.first_price is None or coin.first_price <= 0:
+    if not stats["open"]:
         return False
-    rise = price / coin.first_price
+    climb = price / stats["open"]
     if late:
-        return coin.trades >= 4 and rise >= 0.78 and coin.buy_sol >= coin.sell_sol
-    if slot - coin.born_slot > MAX_AGE_SLOTS:
+        return stats["trades"] >= 4 and climb >= 0.78 and stats["inflow"] >= stats["outflow"]
+    if slot - stats["born"] > AGE_LIMIT:
         return False
-    if coin.trades < MIN_TRADES or len(coin.buyers) < MIN_BUYERS:
+    if stats["trades"] < TRADE_FLOOR or len(stats["buyers"]) < BUYER_FLOOR:
         return False
-    if rise < MIN_RISE or rise > MAX_RISE:
+    if not RISE_BAND[0] <= climb <= RISE_BAND[1]:
         return False
-    return coin.buy_sol >= MIN_BUY_RATIO * max(coin.sell_sol, 1)
+    return stats["inflow"] >= FLOW_MULTIPLE * max(stats["outflow"], 1)
 
 
-def score(coin, price):
-    """Deterministic rank: log price rise, capped flow imbalance, and
-    buyer diversity (many small buyers beat one whale)."""
-    rise = price / coin.first_price
-    flow = coin.buy_sol / max(coin.sell_sol, 1)
-    diversity = min(len(coin.buyers), 24) / 24.0
-    return math.log(rise) + 0.3 * math.log(min(flow, 8.0)) + 0.2 * diversity
+def rank_key(stats, price):
+    """Higher is better: climb, flow dominance, buyer breadth."""
+    climb = price / stats["open"]
+    dominance = stats["inflow"] / max(stats["outflow"], 1)
+    breadth = min(len(stats["buyers"]), 24) / 24.0
+    return math.log(climb) + 0.3 * math.log(min(dominance, 8.0)) + 0.2 * breadth
 
 
-def prune(slot):
-    if len(coins) < 4_000:
+def forget_stale(slot):
+    if len(tape) < 4_000:
         return
-    for mint in [m for m, c in coins.items()
-                 if slot - c.last_slot > MAX_AGE_SLOTS
-                 and m not in entries and m not in traded]:
-        del coins[mint]
+    for mint in [m for m, s in tape.items()
+                 if slot - s["seen"] > AGE_LIMIT
+                 and m not in held and m not in ever_bought]:
+        tape.pop(mint, None)
 
 
 def on_batch(state, batch):
-    global first_slot
-    if first_slot is None:
-        first_slot = batch["slot"]
-    observe(state, batch)
-    prune(batch["slot"])
+    global window_start
+    if window_start is None:
+        window_start = batch["slot"]
+    absorb(state, batch)
+    forget_stale(batch["slot"])
 
     caps = state.hello["caps"]
-    budget = caps["max_orders_per_batch"]
-    orders = exit_orders(state, batch, budget)
+    allowance = caps["max_orders_per_batch"]
+    orders = sell_orders(state, batch, allowance)
 
-    slots = caps["max_open_positions"] - state.committed_position_count()
-    free = state.free_cash_lamports()
-    tx = state.tx_fee_lamports()
-    late = (batch["slot"] - first_slot >= LATE_AFTER_SLOTS
-            and len(traded) < LATE_TARGET_COINS)
+    room = caps["max_open_positions"] - state.committed_position_count()
+    cash = state.free_cash_lamports()
+    fee = state.tx_fee_lamports()
+    late = batch["slot"] - window_start >= LATE_FROM and len(ever_bought) < DISTINCT_GOAL
 
-    ranked = []
-    for mint, coin in coins.items():
-        if mint in traded or mint in entries or mint in state.positions:
+    shortlist = []
+    for mint, stats in tape.items():
+        if mint in ever_bought or mint in held or mint in state.positions:
             continue
         curve = state.curves.get(mint)
-        price = curve_price(curve)
-        if qualifies(coin, curve, price, batch["slot"], late):
-            ranked.append((-score(coin, price), mint, price))
-    ranked.sort()
+        price = spot(curve)
+        if wanted(stats, curve, price, batch["slot"], late):
+            shortlist.append((-rank_key(stats, price), mint, price))
+    shortlist.sort()
 
-    for _, mint, price in ranked:
-        if slots <= 0 or len(orders) >= budget:
+    for _neg, mint, price in shortlist:
+        if room <= 0 or len(orders) >= allowance:
             break
-        amount = min(STAKE, state.max_buy_lamports(mint))
-        if amount < MIN_STAKE or free < amount + tx:
+        spend = min(ORDER_LAMPORTS, state.max_buy_lamports(mint))
+        if spend < FLOOR_LAMPORTS or cash < spend + fee:
             continue
         orders.append({
             "side": "buy",
             "mint": mint,
-            "quote_lamports": amount,
-            "max_slippage_bps": BUY_SLIPPAGE_BPS,
+            "quote_lamports": spend,
+            "max_slippage_bps": BUY_BPS,
         })
-        entries[mint] = [price, batch["slot"], price]
-        traded.add(mint)
-        free -= amount + tx
-        slots -= 1
+        held[mint] = [price, batch["slot"], price]
+        ever_bought.add(mint)
+        cash -= spend + fee
+        room -= 1
     return orders
 
 

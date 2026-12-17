@@ -1,35 +1,38 @@
-# Pump Flow Scalper (Dec 17)
+# Broad-Demand Scalper — Dec 17
 
 [![make.fun · u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123)
 [![rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123/Capybaraooz/pump-flow-scalper-dec17/rank.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123)
 [![reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123/Capybaraooz/pump-flow-scalper-dec17/reward.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123)
 
-Deterministic paper-trading bot for make.fun's pump.fun 6-hour replay,
-ranked by net PnL. Paper money only; no real funds traded.
+A deterministic bot for make.fun's six-hour pump.fun paper replay,
+scored on net PnL.  Paper money only — nothing real is traded.
 
-## Strategy
+## How it trades
 
-Most new bonding-curve coins fade. This bot only spends after the tape
-confirms broad demand:
+New coins mostly fade, so this bot waits for proof of demand:
 
-- **Entry** — within about 14 minutes of creation, at least 12 trades
-  from at least 6 distinct buyers, buy flow at least 2.2x sell flow,
-  price up 30%–140% from first seen, and 4–55 SOL of real quote
-  reserves. Candidates rank by log price rise plus capped flow
-  imbalance plus buyer diversity. Stake is 0.045 SOL.
-- **Exits** — take profit at +40%, stop loss at -19%, a trailing exit
-  14% below the peak once up 25%, or a roughly 22-minute time stop.
-  Positions are always sold whole.
-- **Guardrails** — tiny stakes against the bankroll, at most the
-  harness position cap, and a relaxed late mode after about 2h50m
-  secures at least twenty-eight distinct-coin round trips.
-- **Determinism** — no clock, environment, or randomness; ties break
-  by mint address, so both replay executions emit identical orders.
+- **Buy only broad demand.** Within roughly fourteen minutes of a
+  coin appearing: twelve or more trades, six or more distinct
+  buyers, buy flow at least 2.2 times sell flow, curve price up
+  between 30% and 140% from first sight, and 4–55 SOL of real
+  quote reserves.  Each order is a fixed 0.045 SOL.
+- **Rank by breadth.** Candidates score on log price climb, capped
+  flow dominance, and how many distinct wallets are buying — broad
+  demand outranks a single whale.
+- **Exit mechanically.** Sell the whole position at +40%, at −19%,
+  on a 14% pullback from the peak after +25%, or after about
+  twenty-three minutes, whichever comes first.
+- **Meet the guardrail.** After roughly 2h50m a looser late pass
+  keeps trading until at least twenty-eight distinct coins have
+  been round-tripped.
+- **Stay deterministic.** No clock, environment, or randomness is
+  consulted; ties break by mint address, so repeated replay runs
+  produce identical orders.
 
-## Layout
+## Files
 
-- `main.py` — the bot (Python 3.13, standard library only)
-- `vendor/makefun_bot.py` — the make.fun replay protocol shim from the kit
-- `screenshot.png` — strategy summary card
+- `main.py` — the bot itself (Python 3.13, standard library only)
+- `vendor/makefun_bot.py` — replay protocol shim shipped in the kit
+- `screenshot.png` — one-card summary of the strategy
 
-Entry for: https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123
+Bounty: https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123
